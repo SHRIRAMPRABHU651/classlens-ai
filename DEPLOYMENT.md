@@ -33,6 +33,10 @@ The web app does not need `GEMINI_API_KEY`: all analysis runs on the worker.
 - `GET <worker-url>/health` returns the FFmpeg and FFprobe versions.
 - Upload a short recording and wait for the report with evidence frames.
 
+## Region
+
+The worker calls Gemini, which rejects requests from some server locations with `User location is not supported`. This happened from Render Singapore, so `render.yaml` uses Oregon and `vercel.json` uses `pdx1`, next to the database.
+
 ## Free-plan limits
 
 - The worker sleeps after 15 idle minutes; the first request after that takes about a minute.

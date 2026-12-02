@@ -3,7 +3,7 @@
 databases:
   - name: classlens-db
     plan: free
-    region: singapore
+    region: oregon
     # Vercel functions have no fixed egress IPs, so external connections must be allowed.
     ipAllowList:
       - source: 0.0.0.0/0
@@ -14,7 +14,7 @@ services:
     name: classlens-worker
     runtime: docker
     plan: free
-    region: singapore
+    region: oregon
     dockerfilePath: ./Dockerfile.worker
     dockerContext: .
     healthCheckPath: /health
