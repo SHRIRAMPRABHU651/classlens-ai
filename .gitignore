@@ -1,0 +1,16 @@
+node_modules
+.next
+.env*
+!.env.example
+*.log
+tmp/
+downloads/
+.data/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.vtt
+.DS_Store
+*.tsbuildinfo
