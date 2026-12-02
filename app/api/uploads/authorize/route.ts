@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { ACCESS_DENIED_MESSAGE, hasAccess } from "../../../../lib/access";
 import { getConfig } from "../../../../lib/config";
 import { createAssessmentJob, updateAssessmentJob } from "../../../../lib/jobs";
 import { authorizeDirectUpload } from "../../../../lib/storage";
@@ -7,7 +8,16 @@ export const runtime = "nodejs";
 
 export async function POST(request: Request) {
   try {
+    if (!hasAccess(request)) {
+      return NextResponse.json({ error: ACCESS_DENIED_MESSAGE }, { status: 401 });
+    }
     const cfg = getConfig();
+    if (!cfg.enableExternalAiProcessing) {
+      return NextResponse.json(
+        { error: "External AI processing is disabled (ENABLE_EXTERNAL_AI_PROCESSING=false)." },
+        { status: 403 }
+      );
+    }
     const body = (await request.json()) as {
       filename?: string;
       contentType?: string;

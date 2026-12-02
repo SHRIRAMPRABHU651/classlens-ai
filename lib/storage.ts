@@ -1,12 +1,15 @@
 import crypto from "node:crypto";
-import { promises as fs } from "node:fs";
+import { createWriteStream, promises as fs } from "node:fs";
 import path from "node:path";
+import { Transform, type Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { getConfig } from "./config.ts";
+import { getPgPool } from "./db.ts";
 
 const LOCAL_STORAGE_ROOT = path.join(process.cwd(), ".data", "private-storage");
 
 export interface UploadAuthorization {
-  mode: "local" | "s3-presigned";
+  mode: "local" | "s3-presigned" | "worker";
   storageKey: string;
   uploadUrl: string;
   method: "PUT" | "POST";
@@ -110,6 +113,46 @@ export function isS3Configured(): boolean {
   );
 }
 
+export type StorageMode = "s3-presigned" | "postgres" | "local-private";
+
+export function getStorageMode(): StorageMode {
+  if (isS3Configured()) return "s3-presigned";
+  return getConfig().databaseUrl ? "postgres" : "local-private";
+}
+
+export class UploadTooLargeError extends Error {}
+
+/** Streams an upload to this machine's private disk without buffering it in memory. */
+export async function saveUploadStream(
+  storageKey: string,
+  source: Readable,
+  maxBytes: number
+): Promise<number> {
+  const target = resolveLocalPath(storageKey);
+  const partial = `${target}.${crypto.randomUUID()}.part`;
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  let received = 0;
+  const limiter = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      received += chunk.byteLength;
+      if (received > maxBytes) done(new UploadTooLargeError("Upload exceeds the size limit."));
+      else done(null, chunk);
+    },
+  });
+  try {
+    await pipeline(source, limiter, createWriteStream(partial));
+    if (received === 0) throw new Error("The uploaded recording was empty.");
+    await fs.rename(partial, target);
+  } finally {
+    await fs.rm(partial, { force: true });
+  }
+  return received;
+}
+
+export async function deleteLocalSource(storageKey: string): Promise<void> {
+  await fs.rm(resolveLocalPath(storageKey), { force: true });
+}
+
 export async function authorizeDirectUpload(
   jobId: string,
   filename: string,
@@ -143,10 +186,12 @@ export async function authorizeDirectUpload(
   }
 
   const token = signAssetToken(jobId, "source-upload", expiresMs);
+  const query = `jobId=${encodeURIComponent(jobId)}&token=${encodeURIComponent(token)}`;
+  const workerUrl = getConfig().workerPublicUrl;
   return {
-    mode: "local",
+    mode: workerUrl ? "worker" : "local",
     storageKey,
-    uploadUrl: `/api/uploads/local?jobId=${encodeURIComponent(jobId)}&token=${encodeURIComponent(token)}`,
+    uploadUrl: workerUrl ? `${workerUrl}/upload?${query}` : `/api/uploads/local?${query}`,
     method: "PUT",
     expiresAt,
     headers: { "Content-Type": contentType },
@@ -183,6 +228,16 @@ export async function putPrivateAsset(
     return { storageKey, sha256: digest, sizeBytes: data.byteLength };
   }
 
+  const pool = await getPgPool();
+  if (pool) {
+    await pool.query(
+      `INSERT INTO private_assets (storage_key, content_type, data) VALUES ($1, $2, $3)
+       ON CONFLICT (storage_key) DO UPDATE SET content_type = EXCLUDED.content_type, data = EXCLUDED.data`,
+      [storageKey, contentType, data]
+    );
+    return { storageKey, sha256: digest, sizeBytes: data.byteLength };
+  }
+
   const localPath = resolveLocalPath(storageKey);
   await fs.mkdir(path.dirname(localPath), { recursive: true });
   await fs.writeFile(localPath, data);
@@ -208,25 +263,36 @@ export async function readPrivateAsset(storageKey: string): Promise<Buffer> {
     return Buffer.from(await res.arrayBuffer());
   }
 
-  const localPath = resolveLocalPath(storageKey);
-  return fs.readFile(localPath);
+  const pool = await getPgPool();
+  if (pool) {
+    const res = await pool.query(`SELECT data FROM private_assets WHERE storage_key = $1`, [storageKey]);
+    if (res.rows[0]) return res.rows[0].data as Buffer;
+  }
+
+  return fs.readFile(resolveLocalPath(storageKey));
 }
 
 export async function getLocalOrTempAssetPath(storageKey: string, tempDir: string): Promise<string> {
   if (!isS3Configured()) {
-    return resolveLocalPath(storageKey);
+    const localPath = resolveLocalPath(storageKey);
+    if (await fs.stat(localPath).catch(() => null)) return localPath;
   }
-  const buf = await readPrivateAsset(storageKey);
+  const buf = await readPrivateAsset(storageKey).catch(() => {
+    throw new Error(
+      "The uploaded recording is no longer available (the worker may have restarted). Please upload it again."
+    );
+  });
   const outPath = path.join(tempDir, path.basename(storageKey));
   await fs.writeFile(outPath, buf);
   return outPath;
 }
 
 export async function deleteJobStorage(jobId: string): Promise<void> {
-  if (!isS3Configured()) {
-    const dir = resolveLocalPath(`jobs/${sanitizeKeySegment(jobId)}`);
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
+  if (isS3Configured()) return;
+  const prefix = `jobs/${sanitizeKeySegment(jobId)}`;
+  await fs.rm(resolveLocalPath(prefix), { recursive: true, force: true }).catch(() => {});
+  const pool = await getPgPool();
+  await pool?.query(`DELETE FROM private_assets WHERE starts_with(storage_key, $1)`, [`${prefix}/`]);
 }
 
 export function signAssetToken(jobId: string, assetId: string, expiresAtMs: number): string {

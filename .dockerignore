@@ -1,0 +1,14 @@
+.git
+.next
+node_modules
+.env*
+.data
+tmp
+downloads
+*.log
+*.tsbuildinfo
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi

@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { Pool } from "pg";
 import { getConfig } from "./config.ts";
+import { getPgPool } from "./db.ts";
 import type { AssessmentReport } from "./assessment.ts";
 
 export type JobStatus =
@@ -80,34 +80,6 @@ export interface AssessmentJob {
 }
 
 const LOCAL_JOBS_FILE = path.join(process.cwd(), ".data", "jobs.json");
-let pgPool: Pool | null = null;
-let pgSchemaReady = false;
-
-async function getPgPool(): Promise<Pool | null> {
-  const dbUrl = getConfig().databaseUrl;
-  if (!dbUrl) return null;
-  if (!pgPool) {
-    pgPool = new Pool({ connectionString: dbUrl, max: 5 });
-  }
-  if (!pgSchemaReady) {
-    await pgPool.query(`
-      CREATE TABLE IF NOT EXISTS assessment_jobs (
-        id TEXT PRIMARY KEY,
-        idempotency_key TEXT UNIQUE NOT NULL,
-        status TEXT NOT NULL,
-        payload JSONB NOT NULL,
-        worker_id TEXT,
-        lease_expires_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      CREATE INDEX IF NOT EXISTS idx_assessment_jobs_status ON assessment_jobs (status, lease_expires_at);
-    `);
-    pgSchemaReady = true;
-  }
-  return pgPool;
-}
-
 async function readLocalJobs(): Promise<Record<string, AssessmentJob>> {
   try {
     const raw = await fs.readFile(LOCAL_JOBS_FILE, "utf8");
@@ -328,4 +300,28 @@ export async function deleteAssessmentJob(id: string): Promise<boolean> {
   delete jobs[id];
   await writeLocalJobs(jobs);
   return true;
+}
+
+/**
+ * Extends the lease of a job this worker is still processing, so a long FFmpeg or
+ * Gemini stage is not mistaken for a dead worker. Never revives a finished job.
+ */
+export async function renewJobLease(id: string, workerId: string): Promise<void> {
+  const now = new Date();
+  const leaseUntil = new Date(now.getTime() + getConfig().jobLeaseSeconds * 1000).toISOString();
+  const pool = await getPgPool();
+  if (pool) {
+    await pool.query(
+      `UPDATE assessment_jobs
+         SET lease_expires_at = $3::timestamptz,
+             payload = payload || jsonb_build_object('leaseExpiresAt', $3::text, 'heartbeatAt', $4::text),
+             updated_at = NOW()
+       WHERE id = $1 AND worker_id = $2 AND status NOT IN ('COMPLETED','FAILED','CANCELLED')`,
+      [id, workerId, leaseUntil, now.toISOString()]
+    );
+    return;
+  }
+  const job = await getAssessmentJob(id);
+  if (!job || job.workerId !== workerId || ["COMPLETED", "FAILED", "CANCELLED"].includes(job.status)) return;
+  await updateAssessmentJob(id, { leaseExpiresAt: leaseUntil, heartbeatAt: now.toISOString() });
 }

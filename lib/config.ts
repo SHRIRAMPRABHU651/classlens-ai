@@ -14,6 +14,10 @@ export interface AppConfig {
   workerAuthToken: string;
   mediaSigningSecret: string;
   databaseUrl: string;
+  workerPublicUrl: string;
+  appAccessCode: string;
+  appOrigins: readonly string[];
+  ffmpegThreads: number;
 }
 
 function parsePositiveInt(name: string, raw: string | undefined, fallback: number, min = 1): number {
@@ -102,6 +106,13 @@ export function getConfig(): AppConfig {
       process.env.GEMINI_API_KEY ||
       "classlens-dev-ephemeral-signing-key",
     databaseUrl: process.env.DATABASE_URL || "",
+    workerPublicUrl: (process.env.WORKER_PUBLIC_URL || "").trim().replace(/\/+$/, ""),
+    appAccessCode: (process.env.APP_ACCESS_CODE || "").trim(),
+    appOrigins: (process.env.APP_ORIGIN || "")
+      .split(",")
+      .map((o) => o.trim().replace(/\/+$/, ""))
+      .filter(Boolean),
+    ffmpegThreads: parsePositiveInt("FFMPEG_THREADS", process.env.FFMPEG_THREADS, 0, 0),
   };
 
   return cachedConfig;

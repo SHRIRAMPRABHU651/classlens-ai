@@ -1,12 +1,16 @@
 import { NextResponse } from "next/server";
+import { ACCESS_DENIED_MESSAGE, hasAccess } from "../../../../../lib/access";
 import { getAssessmentJob, updateAssessmentJob } from "../../../../../lib/jobs";
 
 export const runtime = "nodejs";
 
 export async function POST(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  if (!hasAccess(request)) {
+    return NextResponse.json({ error: ACCESS_DENIED_MESSAGE }, { status: 401 });
+  }
   const { id } = await context.params;
   const job = await getAssessmentJob(id);
   if (!job) {

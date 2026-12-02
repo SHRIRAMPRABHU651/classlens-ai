@@ -3,9 +3,25 @@ import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { getConfig } from "../lib/config.ts";
 import type { MediaMetadataRecord } from "../lib/jobs.ts";
 
 const execFileAsync = promisify(execFile);
+
+// Errors only (progress output would overflow the exec buffer on slow machines), and
+// an optional thread cap to keep memory low on small instances.
+function ffmpegBaseArgs(): string[] {
+  const threads = getConfig().ffmpegThreads;
+  const cap = threads > 0 ? ["-threads", String(threads), "-filter_threads", String(threads)] : [];
+  return ["-hide_banner", "-nostats", "-loglevel", "error", "-nostdin", "-y", ...cap];
+}
+
+/** Returns the installed FFmpeg/FFprobe versions; throws if either binary is missing. */
+export async function checkFfmpeg(): Promise<{ ffmpeg: string; ffprobe: string }> {
+  const version = async (bin: string) =>
+    (await execFileAsync(bin, ["-version"])).stdout.split("\n")[0].split(" ")[2];
+  return { ffmpeg: await version("ffmpeg"), ffprobe: await version("ffprobe") };
+}
 
 export interface ExtractedFrame {
   filename: string;
@@ -109,7 +125,7 @@ export async function extractFramesAtInterval(
   await execFileAsync(
     "ffmpeg",
     [
-      "-y",
+      ...ffmpegBaseArgs(),
       "-i",
       filePath,
       "-vf",
@@ -156,7 +172,7 @@ export async function generateContactSheets(
   await execFileAsync(
     "ffmpeg",
     [
-      "-y",
+      ...ffmpegBaseArgs(),
       "-i",
       filePath,
       "-vf",
@@ -181,7 +197,7 @@ export async function extractSingleFrameAt(
 ): Promise<{ filePath: string; sha256: string }> {
   await fs.mkdir(path.dirname(outPath), { recursive: true });
   await execFileAsync("ffmpeg", [
-    "-y",
+    ...ffmpegBaseArgs(),
     "-ss",
     String(Math.max(0, timestampSec)),
     "-i",
@@ -203,7 +219,7 @@ export async function extractMonoAudio(filePath: string, outPath: string): Promi
   await fs.mkdir(path.dirname(outPath), { recursive: true });
   await execFileAsync(
     "ffmpeg",
-    ["-y", "-i", filePath, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", outPath],
+    [...ffmpegBaseArgs(), "-i", filePath, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", outPath],
     { maxBuffer: 20 * 1024 * 1024 }
   );
   return outPath;
@@ -218,7 +234,7 @@ export async function extractAudioClip(
   const safeDur = Math.max(5, Math.min(30, durationSec));
   await fs.mkdir(path.dirname(outPath), { recursive: true });
   await execFileAsync("ffmpeg", [
-    "-y",
+    ...ffmpegBaseArgs(),
     "-ss",
     String(Math.max(0, startSec)),
     "-t",
@@ -285,7 +301,7 @@ export async function extractVideoSegment(
   await execFileAsync(
     "ffmpeg",
     [
-      "-y",
+      ...ffmpegBaseArgs(),
       "-ss",
       String(Math.max(0, startSec)),
       "-t",

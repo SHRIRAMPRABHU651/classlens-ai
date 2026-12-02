@@ -1,4 +1,5 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
+import { ACCESS_DENIED_MESSAGE, hasAccess } from "../../../lib/access";
 import { getConfig } from "../../../lib/config";
 import {
   createAssessmentJob,
@@ -6,11 +7,16 @@ import {
   updateAssessmentJob,
 } from "../../../lib/jobs";
 import { normalizeVideoUrl } from "../../../lib/url-security";
+import { wakeWorker } from "../../../lib/wake-worker";
 
 export const runtime = "nodejs";
+export const maxDuration = 60;
 
 export async function POST(request: Request) {
   try {
+    if (!hasAccess(request)) {
+      return NextResponse.json({ error: ACCESS_DENIED_MESSAGE }, { status: 401 });
+    }
     const cfg = getConfig();
     if (!cfg.enableExternalAiProcessing) {
       return NextResponse.json(
@@ -39,6 +45,7 @@ export async function POST(request: Request) {
         transcriptText: body.transcriptText ?? existing.transcriptText,
         stageMessage: "Queued for FFmpeg & multimodal worker",
       });
+      after(wakeWorker);
       return NextResponse.json({ job: queued }, { status: 202 });
     }
 
@@ -62,6 +69,7 @@ export async function POST(request: Request) {
       stageMessage: "Queued for FFmpeg & multimodal worker",
     });
 
+    after(wakeWorker);
     return NextResponse.json({ job }, { status: 202 });
   } catch (err) {
     return NextResponse.json(

@@ -15,12 +15,19 @@ import { getConfig } from "../lib/config.ts";
 import {
   claimNextQueuedJob,
   getAssessmentJob,
+  renewJobLease,
   updateAssessmentJob,
   type AssessmentJob,
   type EvidenceAssetRecord,
 } from "../lib/jobs.ts";
-import { getLocalOrTempAssetPath, putPrivateAsset } from "../lib/storage.ts";
 import {
+  deleteLocalSource,
+  getLocalOrTempAssetPath,
+  isS3Configured,
+  putPrivateAsset,
+} from "../lib/storage.ts";
+import {
+  checkFfmpeg,
   extractAudioClip,
   extractFramesAtInterval,
   extractMonoAudio,
@@ -30,10 +37,16 @@ import {
   planVideoChunks,
   probeMedia,
 } from "./media.ts";
+import { handleUpload } from "./upload.ts";
 
 const WORKER_ID = `worker-${crypto.randomUUID().slice(0, 8)}`;
 let shuttingDown = false;
 let activeJobs = 0;
+let activeUploads = 0;
+let ffmpegVersions: { ffmpeg: string; ffprobe: string } | null = null;
+
+// Render's free plan sleeps after 15 minutes without inbound traffic.
+const KEEP_AWAKE_INTERVAL_MS = 4 * 60 * 1000;
 
 function parseTimestampSec(ts: string): number | null {
   const m = ts.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
@@ -54,6 +67,9 @@ export async function processJob(job: AssessmentJob): Promise<void> {
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), `classlens-worker-${job.id}-`));
   let sourcePath = "";
   const remoteGeminiNames: string[] = [];
+  const leaseTimer = setInterval(() => {
+    renewJobLease(job.id, WORKER_ID).catch((err) => console.error("Lease renewal failed:", err.message));
+  }, (cfg.jobLeaseSeconds * 1000) / 3);
 
   try {
     if (!cfg.enableExternalAiProcessing) {
@@ -150,7 +166,7 @@ export async function processJob(job: AssessmentJob): Promise<void> {
           Math.max(0, Math.floor(meta.durationSeconds - 180)),
           Math.max(0, Math.floor(meta.durationSeconds - 30)),
         ])
-      ).filter((s) => s >= 0 && s <= meta.durationSeconds);
+      ).filter((s) => s >= 0 && s < meta.durationSeconds);
 
       for (let idx = 0; idx < anchorSeconds.length; idx++) {
         const sec = anchorSeconds[idx];
@@ -200,7 +216,7 @@ export async function processJob(job: AssessmentJob): Promise<void> {
     if (uploaded.name) remoteGeminiNames.push(uploaded.name);
 
     let remote = uploaded;
-    for (let tries = 0; remote.state === FileState.PROCESSING && tries < 90; tries++) {
+    for (let tries = 0; remote.state === FileState.PROCESSING && tries < 300; tries++) {
       await new Promise((r) => setTimeout(r, 2000));
       remote = await ai.files.get({ name: uploaded.name! });
     }
@@ -266,13 +282,21 @@ MEDIA METADATA (FROM FFPROBE):
 
     const parsed = modelOutputSchema.safeParse(JSON.parse(response.text || "{}"));
     if (!parsed.success) {
-      throw new Error("Model output failed strict schema validation.");
+      const issues = parsed.error.issues
+        .slice(0, 5)
+        .map((i) => `${i.path.join(".")}: ${i.message}`)
+        .join("; ");
+      throw new Error(`Model output failed strict schema validation (${issues}).`);
     }
 
     // Extract real frame & audio evidence clips for up to 4 timestamped evidence items
     const timestampedItems = parsed.data.evidence
       .map((ev) => ({ ev, sec: parseTimestampSec(ev.timestamp) }))
-      .filter((x): x is { ev: (typeof parsed.data.evidence)[number]; sec: number } => x.sec !== null)
+      .filter(
+        (x): x is { ev: (typeof parsed.data.evidence)[number]; sec: number } =>
+          // Seeking past the end yields no frame, so out-of-range model timestamps are skipped.
+          x.sec !== null && x.sec < Math.floor(meta.durationSeconds)
+      )
       .slice(0, 4);
 
     for (let i = 0; i < timestampedItems.length; i++) {
@@ -358,6 +382,11 @@ MEDIA METADATA (FROM FFPROBE):
       leaseExpiresAt: undefined,
     });
   } finally {
+    clearInterval(leaseTimer);
+    // The uploaded recording is only needed while the job runs.
+    if (job.storageKey && !isS3Configured()) {
+      await deleteLocalSource(job.storageKey).catch(() => {});
+    }
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
     if (job.sourceUrl && sourcePath) {
       await fs.unlink(sourcePath).catch(() => {});
@@ -375,38 +404,75 @@ async function pollLoop() {
   const cfg = getConfig();
   while (!shuttingDown) {
     if (activeJobs < cfg.maxWorkerConcurrency) {
-      const job = await claimNextQueuedJob(WORKER_ID);
-      if (job) {
-        activeJobs += 1;
-        void processJob(job).finally(() => {
-          activeJobs -= 1;
-        });
-        continue;
+      try {
+        const job = await claimNextQueuedJob(WORKER_ID);
+        if (job) {
+          activeJobs += 1;
+          void processJob(job)
+            .catch((err) => console.error(`Job ${job.id} crashed:`, err.message))
+            .finally(() => {
+              activeJobs -= 1;
+            });
+          continue;
+        }
+      } catch (err) {
+        console.error("Could not poll the job queue:", err instanceof Error ? err.message : err);
+        await new Promise((r) => setTimeout(r, 10_000));
       }
     }
     await new Promise((r) => setTimeout(r, 2000));
   }
 }
 
-export function startWorkerServer() {
-  const port = Number(process.env.PORT || "8080");
+export function createWorkerServer(): http.Server {
   const server = http.createServer((req, res) => {
-    if (req.url === "/health") {
+    const pathname = (req.url || "/").split("?")[0];
+    if (pathname === "/health" || pathname === "/") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ status: "ok", workerId: WORKER_ID, activeJobs }));
+      res.end(
+        JSON.stringify({ status: "ok", workerId: WORKER_ID, activeJobs, ffmpeg: ffmpegVersions })
+      );
+      return;
+    }
+    if (pathname === "/upload") {
+      activeUploads += 1;
+      void handleUpload(req, res).finally(() => {
+        activeUploads -= 1;
+      });
       return;
     }
     res.writeHead(404);
     res.end();
   });
+  // Node's default 5-minute request limit would cut off large uploads on slow links.
+  server.requestTimeout = 30 * 60 * 1000;
+  return server;
+}
 
+export async function startWorkerServer() {
+  // Fail the deploy immediately if the FFmpeg binaries are missing.
+  ffmpegVersions = await checkFfmpeg();
+  console.log(`FFmpeg ${ffmpegVersions.ffmpeg}, FFprobe ${ffmpegVersions.ffprobe}`);
+
+  const port = Number(process.env.PORT || "8080");
+  const server = createWorkerServer();
   server.listen(port, () => {
     console.log(`ClassLens media worker ${WORKER_ID} listening on :${port}`);
   });
 
+  const publicUrl = process.env.RENDER_EXTERNAL_URL;
+  if (publicUrl) {
+    setInterval(() => {
+      if (activeJobs > 0 || activeUploads > 0) {
+        fetch(`${publicUrl}/health`).catch(() => {});
+      }
+    }, KEEP_AWAKE_INTERVAL_MS).unref();
+  }
+
   const shutdown = () => {
     shuttingDown = true;
     server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
@@ -416,5 +482,8 @@ export function startWorkerServer() {
 
 const isMain = process.argv[1]?.endsWith("worker/index.ts") || process.argv[1]?.endsWith("worker\\index.ts");
 if (isMain) {
-  startWorkerServer();
+  startWorkerServer().catch((err) => {
+    console.error("Worker failed to start:", err.message);
+    process.exit(1);
+  });
 }

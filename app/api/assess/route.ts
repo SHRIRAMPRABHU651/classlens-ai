@@ -1,6 +1,7 @@
 import { FileState, GoogleGenAI } from "@google/genai";
 import { promises as fs } from "node:fs";
 import { NextResponse } from "next/server";
+import { ACCESS_DENIED_MESSAGE, hasAccess } from "../../../lib/access";
 import {
   buildAssessmentPrompt,
   buildFinalReport,
@@ -39,6 +40,9 @@ function isRateLimited(request: Request) {
 }
 
 export async function POST(request: Request) {
+  if (!hasAccess(request)) {
+    return NextResponse.json({ error: ACCESS_DENIED_MESSAGE }, { status: 401 });
+  }
   const cfg = getConfig();
   if (!cfg.enableExternalAiProcessing) {
     return NextResponse.json(

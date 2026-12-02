@@ -1,15 +1,21 @@
-# Docker FFmpeg Media Worker Deployment
+# Docker FFmpeg Media Worker
 
-The media worker (`worker/index.ts`) runs FFprobe, FFmpeg, frame/audio extraction, and long-session Gemini evaluation outside Vercel's serverless limits.
+The media worker (`worker/index.ts`) runs FFprobe, FFmpeg, frame/audio extraction and long-session Gemini evaluation outside Vercel's serverless limits. It refuses to start if FFmpeg or FFprobe is missing.
 
-## Build & Run Locally
+## Endpoints
+
+- `GET /health`: status, active jobs and FFmpeg versions.
+- `PUT /upload?jobId=…&token=…`: receives a recording from the browser. The short-lived token is issued by the web app.
+
+## Build & run locally
+
 ```bash
 docker build -f Dockerfile.worker -t classlens-worker .
-docker run --rm -p 8080:8080 --env-file .env.local classlens-worker
+docker run --rm -p 8080:8080 --env-file .env.local -e DATABASE_URL=postgres://... classlens-worker
 ```
-Health check: `GET http://localhost:8080/health` returns `{ "status": "ok", "workerId": "...", "activeJobs": 0 }`.
 
-## Deploy to Google Cloud Run (or Render/Fly/ECS)
-1. Build and push the image using `Dockerfile.worker`.
-2. Configure the same `DATABASE_URL`, `S3_*`, `GEMINI_API_KEY`, `MEDIA_SIGNING_SECRET`, and `ENABLE_EXTERNAL_AI_PROCESSING=true` environment variables as Vercel.
-3. Set container memory to at least `2 GiB` and CPU to `2 vCPU` for 60–90 minute FFmpeg processing, with min instances `1` (or an HTTP wake/scheduler) so queued jobs are claimed promptly.
+## Configuration
+
+`DATABASE_URL`, `GEMINI_API_KEY`, `MEDIA_SIGNING_SECRET` (same as the web app), `ENABLE_EXTERNAL_AI_PROCESSING`, and optionally `APP_ORIGIN`, `FFMPEG_THREADS`, `MAX_WORKER_CONCURRENCY`, `S3_*`.
+
+Render settings are defined in `render.yaml` (see `DEPLOYMENT.md`). For 60–90 minute recordings use at least 2 GiB memory and 2 vCPU. Run a single instance when recordings are uploaded to the worker's disk.

@@ -170,6 +170,9 @@ export default function Home() {
   const [transcriptFile, setTranscriptFile] = useState<File | null>(null);
   const [showTranscript, setShowTranscript] = useState(false);
   const [consent, setConsent] = useState(false);
+  const [accessCode, setAccessCode] = useState("");
+  const [accessCodeRequired, setAccessCodeRequired] = useState(false);
+  const [workerOnly, setWorkerOnly] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [stageIndex, setStageIndex] = useState(0);
@@ -180,6 +183,23 @@ export default function Home() {
   const [error, setError] = useState("");
   const [report, setReport] = useState<Report | null>(null);
   const [copiedNote, setCopiedNote] = useState(false);
+
+  // A hosted deployment has a separate media worker and may require an access code.
+  useEffect(() => {
+    fetch("/api/health")
+      .then((r) => r.json())
+      .then((health) => {
+        setAccessCodeRequired(Boolean(health.accessCodeRequired));
+        if (health.workerPipelineOnly) {
+          setWorkerOnly(true);
+          setPipeline("worker");
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const apiHeaders = (extra: Record<string, string> = {}): Record<string, string> =>
+    accessCode.trim() ? { ...extra, "x-access-code": accessCode.trim() } : extra;
 
   const localPreviewUrl = useMemo(() => {
     if (!file) return null;
@@ -245,9 +265,10 @@ export default function Home() {
   };
 
   const hasValidInput = mode === "upload" ? Boolean(file) : videoUrl.trim().length > 8;
+  const hasAccessCode = !accessCodeRequired || accessCode.trim().length > 0;
 
   const assess = async () => {
-    if (!hasValidInput || !consent || loading) return;
+    if (!hasValidInput || !consent || !hasAccessCode || loading) return;
     setLoading(true);
     setStageIndex(0);
     setError("");
@@ -266,7 +287,7 @@ export default function Home() {
           setJobStageMsg("Authorizing direct upload to private storage...");
           const authRes = await fetch("/api/uploads/authorize", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: apiHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify({
               filename: file.name,
               contentType: file.type || "video/mp4",
@@ -278,7 +299,11 @@ export default function Home() {
 
           activeJobId = authPayload.jobId;
           setJobId(activeJobId);
-          setJobStageMsg("Uploading recording directly to private storage...");
+          setJobStageMsg(
+            authPayload.upload.mode === "worker"
+              ? "Uploading recording to the media worker (it may take a minute to wake up)..."
+              : "Uploading recording directly to private storage..."
+          );
 
           const putRes = await fetch(authPayload.upload.uploadUrl, {
             method: authPayload.upload.method || "PUT",
@@ -289,7 +314,7 @@ export default function Home() {
 
           const queueRes = await fetch("/api/jobs", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: apiHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify({ jobId: activeJobId, transcriptText }),
           });
           const queuePayload = await queueRes.json();
@@ -298,7 +323,7 @@ export default function Home() {
           setJobStageMsg("Creating durable assessment job...");
           const queueRes = await fetch("/api/jobs", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: apiHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify({ videoUrl: videoUrl.trim(), transcriptText }),
           });
           const queuePayload = await queueRes.json();
@@ -310,7 +335,9 @@ export default function Home() {
         // Poll job status until terminal state
         for (;;) {
           await new Promise((r) => setTimeout(r, 2500));
-          const pollRes = await fetch(`/api/jobs/${encodeURIComponent(activeJobId)}`);
+          const pollRes = await fetch(`/api/jobs/${encodeURIComponent(activeJobId)}`, {
+            headers: apiHeaders(),
+          });
           const jobData = await pollRes.json();
           if (!pollRes.ok) throw new Error(jobData.error || "Failed to check job status.");
           setJobStageMsg(`${jobData.status}: ${jobData.stageMessage || "Processing..."}`);
@@ -336,7 +363,7 @@ export default function Home() {
         body.append("transcript", transcriptFile);
       }
 
-      const response = await fetch("/api/assess", { method: "POST", body });
+      const response = await fetch("/api/assess", { method: "POST", headers: apiHeaders(), body });
       const payload = await response.json();
       if (!response.ok) {
         throw new Error(payload.error || "The assessment could not be completed.");
@@ -351,12 +378,18 @@ export default function Home() {
 
   const cancelCurrentJob = async () => {
     if (!jobId) return;
-    await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" }).catch(() => {});
+    await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+      headers: apiHeaders(),
+    }).catch(() => {});
   };
 
   const deleteJobAssets = async () => {
     if (!jobId) return;
-    await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" }).catch(() => {});
+    await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+      method: "DELETE",
+      headers: apiHeaders(),
+    }).catch(() => {});
     resetAssessment();
   };
 
@@ -562,6 +595,19 @@ export default function Home() {
             </span>
           </label>
 
+          {accessCodeRequired && (
+            <label className="access-row">
+              <span>Access code</span>
+              <input
+                type="password"
+                autoComplete="off"
+                value={accessCode}
+                onChange={(e) => setAccessCode(e.target.value)}
+                placeholder="Enter the access code for this deployment"
+              />
+            </label>
+          )}
+
           <div className="submit-bar">
             <select
               aria-label="Processing pipeline"
@@ -570,13 +616,13 @@ export default function Home() {
               onChange={(e) => setPipeline(e.target.value as "direct" | "worker")}
               disabled={loading}
             >
-              <option value="direct">Direct Analysis (Quick Local / Demo)</option>
+              {!workerOnly && <option value="direct">Direct Analysis (Quick Local / Demo)</option>}
               <option value="worker">Durable FFmpeg Worker (60–90m &amp; Evidence Clips)</option>
             </select>
             <button
               type="button"
               className="btn-primary"
-              disabled={!hasValidInput || !consent || loading}
+              disabled={!hasValidInput || !consent || !hasAccessCode || loading}
               onClick={assess}
             >
               {loading ? "Analysing recording..." : "Assess Class Quality"}
